@@ -340,6 +340,72 @@ function buildGsdCoreArtifacts({ coreRoot }) {
   return artifacts;
 }
 
+// ── Auxiliary runtime scripts ──────────────────────────────────────────────
+
+/**
+ * Scripts outside gsd-core/ that gsd-core's own installer copies next to the
+ * config root because runtime code requires them at load time:
+ *   - scripts/fix-slash-commands.cjs — required at module top level by
+ *     gsd-core/bin/lib/command-roster.cjs; without it every gsd-tools
+ *     invocation crashes with MODULE_NOT_FOUND (#1223).
+ *   - scripts/gen-capability-registry.cjs + scripts/gen-loop-host-contract.cjs
+ *     — required lazily by gsd-core/bin/lib/capability-loader.cjs during
+ *     overlay composition (#1920).
+ * The scripts/-relative require closure (lib/cli-exit.cjs,
+ * lib/exit-code-registry.cjs) ships with them, mirroring the official
+ * installer's guarantee that the engine's module graph is complete.
+ */
+const RUNTIME_SCRIPT_SEEDS = Object.freeze([
+  'fix-slash-commands.cjs',
+  'gen-capability-registry.cjs',
+  'gen-loop-host-contract.cjs',
+]);
+
+/** True when `child` lives strictly under `parent`. */
+function isInside(child, parent) {
+  const rel = path.relative(parent, child);
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+/** Resolve a relative require against `fromFile`, tolerating a missing extension. */
+function resolveRelativeRequire(fromFile, request) {
+  if (!request.startsWith('.')) return null;
+  const base = path.resolve(path.dirname(fromFile), request);
+  for (const candidate of [base, `${base}.cjs`, `${base}.js`]) {
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
+  }
+  return null;
+}
+
+/** Return the runtime-required scripts plus their in-scripts require closure. */
+function buildScriptsArtifacts({ coreRoot }) {
+  const scriptsDir = path.join(coreRoot, 'scripts');
+  if (!fs.existsSync(scriptsDir)) return [];
+  const seen = new Set();
+  const queue = [...RUNTIME_SCRIPT_SEEDS];
+  const artifacts = [];
+  while (queue.length > 0) {
+    const rel = queue.shift();
+    const abs = path.join(scriptsDir, rel);
+    if (seen.has(rel) || !fs.existsSync(abs)) continue;
+    seen.add(rel);
+    const source = fs.readFileSync(abs, 'utf8');
+    artifacts.push({
+      relativePath: `scripts/${rel.split(path.sep).join('/')}`,
+      content: convertClaudeToCodeArtsMarkdown(source),
+    });
+    const requireRe = /require\(\s*['"](\.[^'"]+)['"]\s*\)/g;
+    let match;
+    while ((match = requireRe.exec(source)) !== null) {
+      const target = resolveRelativeRequire(abs, match[1]);
+      if (target && isInside(target, scriptsDir)) {
+        queue.push(path.relative(scriptsDir, target));
+      }
+    }
+  }
+  return artifacts;
+}
+
 // ── Plugin bridge projection ───────────────────────────────────────────────
 
 const PLUGIN_RELATIVE_PATH = 'plugin/gsd-core.js';
@@ -404,6 +470,7 @@ module.exports = Object.freeze({
   buildCommandArtifacts,
   buildHookArtifacts,
   buildGsdCoreArtifacts,
+  buildScriptsArtifacts,
   buildRuntimeMarkerArtifact,
   buildPluginArtifact,
   RUNTIME_MARKER_RELATIVE_PATH,

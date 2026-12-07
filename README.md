@@ -54,6 +54,7 @@ gsd-codearts uninstall
 ├── agents/gsd-<name>.md          # @gsd-<name> subagents (mode: subagent, hidden)
 ├── skills/gsd-<name>/SKILL.md    # skills
 ├── hooks/                        # GSD hook scripts + hooks/lib helpers
+├── scripts/                      # load-time requires outside gsd-core/ (#1223/#1920)
 ├── plugin/gsd-core.js            # OpenCode-derived hook bridge
 ├── gsd-core/                     # engine (bin/gsd-tools.cjs, workflows, references, ...)
 │   └── .gsd-runtime              # runtime marker: "codearts"
@@ -107,7 +108,8 @@ Negotiated profile: **programmatic-cli** (imperative + slash-file).
 - **`$ARGUMENTS` substitution is inherited from OpenCode** — CodeArts documents command templates but not the placeholder; the fork's command renderer substitutes `$ARGUMENTS` before sending the prompt. GSD command bodies are projected verbatim.
 - **`gsd-check-update` is skipped by design** — GSD's npm self-update is meaningless inside CodeArts and would add a network call per session. The bridge drops the call; the two scripts are not shipped.
 - **Two hook dependencies degrade to fallbacks** — `gsd-context-monitor.js` and `gsd-worktree-path-guard.js` optionally require `../gsd-core/bin/*` inside `try/catch`. Outside a source build those requires fail: the former falls back from the GSD runtime clock to `new Date()`, the latter keeps an identity `readOnlyGitEnv`. Safety guards are unaffected.
-- **The plugin's namespace converter degrades to a no-op** — the bridge's `getNamespaceConverter` requires `REPO_ROOT/scripts/fix-slash-commands.cjs`, and `scripts/` is outside the projection. This is the upstream-designed degradation (the same happens on OpenCode's official install): the plugin still works, it just cannot convert `/gsd:*` spellings at runtime. The projection already rewrites those spellings statically, so nothing is lost.
+- **The plugin's namespace converter degrades to a no-op** — the bridge loads `scripts/fix-slash-commands.cjs` (projected), but its `COMMANDS_DIR` points at `commands/gsd/`, while CodeArts uses the flat `commands/gsd-*.md` layout. The command-name registry is therefore empty and the runtime transform no-ops. The projection already rewrites those spellings statically, so nothing is lost.
+- **Runtime scripts outside `gsd-core/` are projected** — `scripts/fix-slash-commands.cjs` is a top-level require of `gsd-core/bin/lib/command-roster.cjs`; a projection without it installs a `gsd-tools` that crashes on every invocation with `MODULE_NOT_FOUND` (#1223). `gen-capability-registry.cjs` + `gen-loop-host-contract.cjs` and their `lib/` closure are copied for the same class of reason (#1920). `doctor` fails if the load-time module graph is incomplete.
 
 ## How it works
 

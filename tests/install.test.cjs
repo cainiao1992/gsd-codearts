@@ -26,6 +26,17 @@ test('install writes the projection and uninstall removes it', () => {
     assert.ok(fs.existsSync(path.join(root, 'gsd-core/bin/gsd-tools.cjs')));
     assert.equal(fs.readFileSync(path.join(root, 'gsd-core/.gsd-runtime'), 'utf8').trim(), 'codearts');
 
+    // Regression: command-roster.cjs requires scripts/fix-slash-commands.cjs at
+    // load time; a projection without it installs a gsd-tools that cannot start
+    // (#1223). Prove the real binary runs from the installed tree.
+    assert.ok(fs.existsSync(path.join(root, 'scripts/fix-slash-commands.cjs')));
+    const identity = execFileSync(
+      process.execPath,
+      [path.join(root, 'gsd-core/bin/gsd-tools.cjs'), 'runtime-identity', '--raw'],
+      { encoding: 'utf8' },
+    );
+    assert.match(identity, /"packageName":"@opengsd\/gsd-core"/);
+
     const manifest = JSON.parse(fs.readFileSync(path.join(root, '.gsd-codearts-manifest.json'), 'utf8'));
     assert.ok(manifest.files.length > 900);
 

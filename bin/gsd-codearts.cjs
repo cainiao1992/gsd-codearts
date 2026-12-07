@@ -160,6 +160,9 @@ function buildAllArtifacts(coreRoot) {
     // The engine ships with the projection: every skill and workflow resolves
     // gsd_run into <configDir>/gsd-core/bin/gsd-tools.cjs.
     ...projection.buildGsdCoreArtifacts({ coreRoot }),
+    // Load-time requires outside gsd-core/: command-roster.js needs
+    // scripts/fix-slash-commands.cjs or every gsd-tools call crashes.
+    ...projection.buildScriptsArtifacts({ coreRoot }),
     projection.buildRuntimeMarkerArtifact(),
     ...plugin.buildPluginArtifacts({ coreRoot }),
   ];
@@ -236,12 +239,14 @@ function cmdInstall({ root, force }) {
     (a) => a.relativePath.startsWith('gsd-core/') && a.relativePath !== projection.RUNTIME_MARKER_RELATIVE_PATH,
   ).length;
   const pluginCount = count('plugin/');
+  const scriptCount = count('scripts/');
 
   if (agentCount) console.log(`${OK} Projected ${agentCount} agent${agentCount === 1 ? '' : 's'}`);
   if (skillCount) console.log(`${OK} Projected ${skillCount} skill${skillCount === 1 ? '' : 's'}`);
   if (commandCount) console.log(`${OK} Projected ${commandCount} command${commandCount === 1 ? '' : 's'}`);
   if (hookCount) console.log(`${OK} Projected ${hookCount} hook scripts + ${hookLibCount} lib helpers`);
   if (engineCount) console.log(`${OK} Bundled gsd-core engine (${engineCount} files, runtime marker "${projection.RUNTIME_MARKER_VALUE}")`);
+  if (scriptCount) console.log(`${OK} Projected ${scriptCount} runtime script${scriptCount === 1 ? '' : 's'} (load-time requires)`);
   if (pluginCount) console.log(`${OK} Installed hook bridge plugin (${projection.PLUGIN_RELATIVE_PATH})`);
 
   writeManifest(root, entries);
@@ -347,11 +352,25 @@ function cmdDoctor() {
   }
   console.log(`${OK} Engine: gsd-tools.cjs present, runtime marker "${projection.RUNTIME_MARKER_VALUE}"`);
 
+  // gsd-tools's module graph reaches outside gsd-core/: command-roster.cjs
+  // requires scripts/fix-slash-commands.cjs at load time (#1223). A projection
+  // that drops it installs a gsd-tools that cannot start.
+  const scriptEntry = path.join(coreRoot, 'scripts', 'fix-slash-commands.cjs');
+  if (!fs.existsSync(scriptEntry)) {
+    console.error(`${FAIL} Load-time script missing from gsd-core package: ${scriptEntry}`);
+    return 1;
+  }
+  if (!produced.has('scripts/fix-slash-commands.cjs')) {
+    console.error(`${FAIL} Projection omits scripts/fix-slash-commands.cjs — gsd-tools would crash`);
+    return 1;
+  }
+  console.log(`${OK} Runtime scripts: load-time module graph complete`);
+
   const count = (prefix, flatOnly = false) => countArtifacts(artifacts, prefix, flatOnly);
   console.log(
     `${OK} Projection: ${count('agents/')} agents, ${count('skills/')} skills, ` +
     `${count('commands/')} commands, ${count('hooks/', true)} hooks ` +
-    `(+${count('hooks/lib/')} lib helpers), ${count('plugin/')} plugin`,
+    `(+${count('hooks/lib/')} lib helpers), ${count('scripts/')} scripts, ${count('plugin/')} plugin`,
   );
   console.log(`${OK} Healthy.`);
   return 0;

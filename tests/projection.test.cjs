@@ -145,3 +145,20 @@ test('buildPluginArtifact injects CodeArts env and drops check-update', async ()
   assert.doesNotMatch(artifact.content, /CLAUDE_PLUGIN_ROOT/);
   assert.ok(path.isAbsolute(eos.resolveCoreRoot()));
 });
+
+test('buildScriptsArtifacts ships the load-time module graph outside gsd-core/', () => {
+  const eos = require('../src/eos.cjs');
+  const artifacts = p.buildScriptsArtifacts({ coreRoot: eos.resolveCoreRoot() });
+  const paths = artifacts.map((a) => a.relativePath).sort();
+  assert.deepEqual(paths, [
+    'scripts/fix-slash-commands.cjs',
+    'scripts/gen-capability-registry.cjs',
+    'scripts/gen-loop-host-contract.cjs',
+    'scripts/lib/cli-exit.cjs',
+    'scripts/lib/exit-code-registry.cjs',
+  ]);
+  // command-roster.cjs requires this at module load; without it every
+  // gsd-tools invocation dies with MODULE_NOT_FOUND (#1223).
+  const fix = artifacts.find((a) => a.relativePath === 'scripts/fix-slash-commands.cjs');
+  assert.match(fix.content, /^'use strict';/);
+});
