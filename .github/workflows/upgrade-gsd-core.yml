@@ -91,6 +91,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="v$(node -p "require('./package.json').version")"
+          # Idempotent: a Release may already exist (manual creation, or a
+          # tag-triggered release.yml racing this workflow).
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists — skipping creation."
+            exit 0
+          fi
           PREV="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
           if [ -n "${PREV}" ]; then
             NOTES="$(git log --oneline --no-merges "${PREV}..${TAG}" | sed 's/^/- /')"
