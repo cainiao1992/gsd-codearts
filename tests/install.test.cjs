@@ -1,0 +1,101 @@
+'use strict';
+
+/**
+ * End-to-end install/uninstall round-trip against a throwaway config dir.
+ * Run with `npm test` (node --test).
+ */
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+
+const BIN = path.join(__dirname, '..', 'bin', 'gsd-codearts.cjs');
+
+test('install writes the projection and uninstall removes it', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-codearts-install-'));
+  try {
+    execFileSync(process.execPath, [BIN, 'install', '--root', root], { stdio: 'pipe' });
+
+    assert.ok(fs.existsSync(path.join(root, 'commands/gsd-help.md')));
+    assert.ok(fs.existsSync(path.join(root, 'agents/gsd-executor.md')));
+    assert.ok(fs.existsSync(path.join(root, 'skills/gsd-plan-phase/SKILL.md')));
+    assert.ok(fs.existsSync(path.join(root, 'plugin/gsd-core.js')));
+    assert.ok(fs.existsSync(path.join(root, 'gsd-core/bin/gsd-tools.cjs')));
+    assert.equal(fs.readFileSync(path.join(root, 'gsd-core/.gsd-runtime'), 'utf8').trim(), 'codearts');
+
+    const manifest = JSON.parse(fs.readFileSync(path.join(root, '.gsd-codearts-manifest.json'), 'utf8'));
+    assert.ok(manifest.files.length > 900);
+
+    execFileSync(process.execPath, [BIN, 'uninstall', '--root', root], { stdio: 'pipe' });
+    assert.equal(fs.existsSync(path.join(root, '.gsd-codearts-manifest.json')), false);
+    assert.equal(fs.existsSync(path.join(root, 'commands')), false);
+    assert.equal(fs.existsSync(path.join(root, 'skills')), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('install is idempotent and doctor passes against the package', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-codearts-idem-'));
+  try {
+    execFileSync(process.execPath, [BIN, 'install', '--root', root], { stdio: 'pipe' });
+    execFileSync(process.execPath, [BIN, 'install', '--root', root], { stdio: 'pipe' });
+    const output = execFileSync(process.execPath, [BIN, 'doctor'], { encoding: 'utf8' });
+    assert.match(output, /Healthy\./);
+    assert.match(output, /profile "programmatic-cli"/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('install refuses user-modified files without writing anything, --force recovers', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-codearts-guard-'));
+  const probe = path.join(root, 'commands/gsd-help.md');
+  const untouched = path.join(root, 'agents/gsd-executor.md');
+  try {
+    execFileSync(process.execPath, [BIN, 'install', '--root', root], { stdio: 'pipe' });
+    const probeBefore = fs.readFileSync(probe, 'utf8');
+    const untouchedBefore = fs.readFileSync(untouched, 'utf8');
+
+    // Simulate a user edit against one projected file.
+    fs.writeFileSync(probe, probeBefore.replace('description:', 'description: # user edit\n# old:'));
+
+    // Re-install without --force must fail and leave every file untouched.
+    let failed = false;
+    try {
+      execFileSync(process.execPath, [BIN, 'install', '--root', root], { stdio: 'pipe' });
+    } catch (err) {
+      failed = true;
+      assert.match(String(err.stderr), /modified since the last install/);
+      assert.match(String(err.stderr), /Nothing was written/);
+    }
+    assert.ok(failed, 'install must exit non-zero when a tracked file was modified');
+    assert.equal(fs.readFileSync(probe, 'utf8').includes('# user edit'), true);
+    assert.equal(fs.readFileSync(untouched, 'utf8'), untouchedBefore);
+
+    // --force clobbers the edit and restores a consistent manifest.
+    execFileSync(process.execPath, [BIN, 'install', '--root', root, '--force'], { stdio: 'pipe' });
+    assert.equal(fs.readFileSync(probe, 'utf8'), probeBefore);
+    // A follow-up install without --force succeeds again — the manifest now
+    // matches what is on disk.
+    execFileSync(process.execPath, [BIN, 'install', '--root', root], { stdio: 'pipe' });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('launcher and shell hooks keep the executable bit after install', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-codearts-mode-'));
+  try {
+    execFileSync(process.execPath, [BIN, 'install', '--root', root], { stdio: 'pipe' });
+    const launcher = fs.statSync(path.join(root, 'gsd-core/bin/gsd_run'));
+    assert.equal(launcher.mode & 0o111, 0o111, 'gsd_run must be executable');
+    const shellHook = fs.statSync(path.join(root, 'hooks/gsd-session-state.sh'));
+    assert.equal(shellHook.mode & 0o111, 0o111, 'shell hooks must be executable');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
