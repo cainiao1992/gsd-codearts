@@ -160,6 +160,9 @@ function buildAllArtifacts(coreRoot) {
     // The engine ships with the projection: every skill and workflow resolves
     // gsd_run into <configDir>/gsd-core/bin/gsd-tools.cjs.
     ...projection.buildGsdCoreArtifacts({ coreRoot }),
+    // gsd-core/VERSION is installer-written in an official install; the engine
+    // reads it first for every version gate.
+    projection.buildVersionArtifact({ coreRoot }),
     // Load-time requires outside gsd-core/: command-roster.js needs
     // scripts/fix-slash-commands.cjs or every gsd-tools call crashes.
     ...projection.buildScriptsArtifacts({ coreRoot }),
@@ -351,6 +354,21 @@ function cmdDoctor() {
     return 1;
   }
   console.log(`${OK} Engine: gsd-tools.cjs present, runtime marker "${projection.RUNTIME_MARKER_VALUE}"`);
+
+  // gsd-core/VERSION is read first by readHostVersion()/resolveVersionFrom();
+  // without it every version gate degrades to 0.0.0.
+  const versionEntry = path.join(coreRoot, 'gsd-core', 'VERSION');
+  const expectedVersion = JSON.parse(fs.readFileSync(path.join(coreRoot, 'package.json'), 'utf8')).version;
+  const versionArtifact = artifacts.find((a) => a.relativePath === 'gsd-core/VERSION');
+  if (!versionArtifact || versionArtifact.content !== expectedVersion) {
+    console.error(`${FAIL} Projection VERSION mismatch (expected ${expectedVersion})`);
+    return 1;
+  }
+  if (fs.existsSync(versionEntry) && fs.readFileSync(versionEntry, 'utf8').trim() !== expectedVersion) {
+    console.error(`${FAIL} Installed VERSION does not match gsd-core ${expectedVersion}: ${versionEntry}`);
+    return 1;
+  }
+  console.log(`${OK} Version: gsd-core ${expectedVersion}`);
 
   // gsd-tools's module graph reaches outside gsd-core/: command-roster.cjs
   // requires scripts/fix-slash-commands.cjs at load time (#1223). A projection

@@ -26,6 +26,11 @@ test('install writes the projection and uninstall removes it', () => {
     assert.ok(fs.existsSync(path.join(root, 'gsd-core/bin/gsd-tools.cjs')));
     assert.equal(fs.readFileSync(path.join(root, 'gsd-core/.gsd-runtime'), 'utf8').trim(), 'codearts');
 
+    // gsd-core/VERSION is installer-written in an official install; the engine
+    // reads it first for every version gate.
+    const expectedVersion = require('../node_modules/@opengsd/gsd-core/package.json').version;
+    assert.equal(fs.readFileSync(path.join(root, 'gsd-core/VERSION'), 'utf8'), expectedVersion);
+
     // Regression: command-roster.cjs requires scripts/fix-slash-commands.cjs at
     // load time; a projection without it installs a gsd-tools that cannot start
     // (#1223). Prove the real binary runs from the installed tree.
@@ -36,6 +41,7 @@ test('install writes the projection and uninstall removes it', () => {
       { encoding: 'utf8' },
     );
     assert.match(identity, /"packageName":"@opengsd\/gsd-core"/);
+    assert.match(identity, new RegExp(`"version":"${expectedVersion.replace(/\./g, '\\.')}"`));
 
     const manifest = JSON.parse(fs.readFileSync(path.join(root, '.gsd-codearts-manifest.json'), 'utf8'));
     assert.ok(manifest.files.length > 900);

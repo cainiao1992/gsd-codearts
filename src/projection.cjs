@@ -351,6 +351,8 @@ function buildGsdCoreArtifacts({ coreRoot }) {
  *   - scripts/gen-capability-registry.cjs + scripts/gen-loop-host-contract.cjs
  *     — required lazily by gsd-core/bin/lib/capability-loader.cjs during
  *     overlay composition (#1920).
+ *   - scripts/release-notes/conventional-title.cjs — required at module top
+ *     level by gsd-core/bin/lib/undo-commit-selection.cjs (the undo command).
  * The scripts/-relative require closure (lib/cli-exit.cjs,
  * lib/exit-code-registry.cjs) ships with them, mirroring the official
  * installer's guarantee that the engine's module graph is complete.
@@ -359,6 +361,7 @@ const RUNTIME_SCRIPT_SEEDS = Object.freeze([
   'fix-slash-commands.cjs',
   'gen-capability-registry.cjs',
   'gen-loop-host-contract.cjs',
+  'release-notes/conventional-title.cjs',
 ]);
 
 /** True when `child` lives strictly under `parent`. */
@@ -404,6 +407,22 @@ function buildScriptsArtifacts({ coreRoot }) {
     }
   }
   return artifacts;
+}
+
+/**
+ * gsd-core/VERSION is written by gsd-core's installer, not shipped in the npm
+ * package. The engine reads it first in `readHostVersion()` /
+ * `resolveVersionFrom()`; without it version falls back to the host's
+ * package.json (which for CodeArts is the plugin-dependency file, not a GSD
+ * version) and every version gate degrades to 0.0.0. Mirror the installer:
+ * write the exact package version, no trailing newline.
+ */
+function buildVersionArtifact({ coreRoot }) {
+  const pkg = JSON.parse(fs.readFileSync(path.join(coreRoot, 'package.json'), 'utf8'));
+  return {
+    relativePath: 'gsd-core/VERSION',
+    content: pkg.version,
+  };
 }
 
 // ── Plugin bridge projection ───────────────────────────────────────────────
@@ -471,6 +490,7 @@ module.exports = Object.freeze({
   buildHookArtifacts,
   buildGsdCoreArtifacts,
   buildScriptsArtifacts,
+  buildVersionArtifact,
   buildRuntimeMarkerArtifact,
   buildPluginArtifact,
   RUNTIME_MARKER_RELATIVE_PATH,

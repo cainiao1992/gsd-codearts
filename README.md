@@ -109,7 +109,7 @@ Negotiated profile: **programmatic-cli** (imperative + slash-file).
 - **`gsd-check-update` is skipped by design** — GSD's npm self-update is meaningless inside CodeArts and would add a network call per session. The bridge drops the call; the two scripts are not shipped.
 - **Two hook dependencies degrade to fallbacks** — `gsd-context-monitor.js` and `gsd-worktree-path-guard.js` optionally require `../gsd-core/bin/*` inside `try/catch`. Outside a source build those requires fail: the former falls back from the GSD runtime clock to `new Date()`, the latter keeps an identity `readOnlyGitEnv`. Safety guards are unaffected.
 - **The plugin's namespace converter degrades to a no-op** — the bridge loads `scripts/fix-slash-commands.cjs` (projected), but its `COMMANDS_DIR` points at `commands/gsd/`, while CodeArts uses the flat `commands/gsd-*.md` layout. The command-name registry is therefore empty and the runtime transform no-ops. The projection already rewrites those spellings statically, so nothing is lost.
-- **Runtime scripts outside `gsd-core/` are projected** — `scripts/fix-slash-commands.cjs` is a top-level require of `gsd-core/bin/lib/command-roster.cjs`; a projection without it installs a `gsd-tools` that crashes on every invocation with `MODULE_NOT_FOUND` (#1223). `gen-capability-registry.cjs` + `gen-loop-host-contract.cjs` and their `lib/` closure are copied for the same class of reason (#1920). `doctor` fails if the load-time module graph is incomplete.
+- **Runtime scripts outside `gsd-core/` are projected** — `scripts/fix-slash-commands.cjs` is a top-level require of `gsd-core/bin/lib/command-roster.cjs`; a projection without it installs a `gsd-tools` that crashes on every invocation with `MODULE_NOT_FOUND` (#1223). `gen-capability-registry.cjs` + `gen-loop-host-contract.cjs` and their `lib/` closure are copied for the same class of reason (#1920), as is `release-notes/conventional-title.cjs` (top-level require of `undo-commit-selection.cjs`). `doctor` fails if the load-time module graph is incomplete.
 
 ## How it works
 
@@ -118,7 +118,7 @@ Negotiated profile: **programmatic-cli** (imperative + slash-file).
 3. Applies CodeArts-specific conversions: `/gsd:` → `/gsd-`, `.claude` → `.codeartsdoer`, `CLAUDE_CONFIG_DIR` → `KERNEL_CONFIG_DIR`, `CLAUDE.md` → `AGENTS.md`, and frontmatter sanitisation for CodeArts' command/agent/skill schemas.
 4. Writes projected files to `~/.codeartsdoer/commands/`, `agents/`, `skills/`, `hooks/`, `gsd-core/` and `plugin/`.
 5. Copies gsd-core's OpenCode plugin as the hook bridge and injects `CODEARTS_PLUGIN_ROOT` / `KERNEL_CONFIG_DIR` so spawned hook scripts resolve the install root.
-6. Writes `~/.codeartsdoer/gsd-core/.gsd-runtime` containing `codearts`.
+6. Writes `~/.codeartsdoer/gsd-core/.gsd-runtime` containing `codearts`, plus `gsd-core/VERSION` (installer-written in an official install; the engine's primary version source).
 7. Tracks installed files in `.gsd-codearts-manifest.json` for clean uninstall. Engine runtime state under `~/.codeartsdoer/.gsd/` (e.g. the dispatch-isolation sentinel) is written by the engine during use and is deliberately left alone.
 
 ## Automated gsd-core upgrades

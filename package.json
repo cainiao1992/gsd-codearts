@@ -1,6 +1,6 @@
 {
   "name": "gsd-codearts",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Embeds GSD in Huawei Cloud CodeArts Agent CLI through the GSD Host-Integration Interface.",
   "license": "Apache-2.0",
   "author": "cainiao1992",

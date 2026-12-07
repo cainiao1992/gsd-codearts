@@ -156,9 +156,19 @@ test('buildScriptsArtifacts ships the load-time module graph outside gsd-core/',
     'scripts/gen-loop-host-contract.cjs',
     'scripts/lib/cli-exit.cjs',
     'scripts/lib/exit-code-registry.cjs',
+    'scripts/release-notes/conventional-title.cjs',
   ]);
   // command-roster.cjs requires this at module load; without it every
   // gsd-tools invocation dies with MODULE_NOT_FOUND (#1223).
   const fix = artifacts.find((a) => a.relativePath === 'scripts/fix-slash-commands.cjs');
   assert.match(fix.content, /^'use strict';/);
+});
+
+test('buildVersionArtifact writes the gsd-core package version without newline', () => {
+  const eos = require('../src/eos.cjs');
+  const artifact = p.buildVersionArtifact({ coreRoot: eos.resolveCoreRoot() });
+  const pkg = require('../node_modules/@opengsd/gsd-core/package.json');
+  assert.equal(artifact.relativePath, 'gsd-core/VERSION');
+  assert.equal(artifact.content, pkg.version);
+  assert.doesNotMatch(artifact.content, /\n$/);
 });
