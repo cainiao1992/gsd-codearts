@@ -9,18 +9,31 @@
  * derived hook-bridge plugin, records every written file in a manifest so
  * uninstall is deterministic, and hash-protects user-modified files.
  *
+ * CodeArts is an OpenCode fork, so unlike the settings.json-based EoS adapters
+ * there is no host config file to wire: the plugin dir is scanned and loaded by
+ * the host itself. The install therefore owns only the projected tree plus the
+ * small machine-wide GSD defaults the engine needs.
+ *
  * Commands: install, uninstall, descriptor, doctor. No external deps.
  */
+
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
 
 const eos = require('../src/eos.cjs');
+const engineLoader = require('../src/engine.cjs');
 const projection = require('../src/projection.cjs');
 const plugin = require('../src/plugin.cjs');
 
 const MANIFEST_NAME = '.gsd-codearts-manifest.json';
+const GSD_DIR_NAME = '.gsd';
+const DEFAULTS_FILE_NAME = 'defaults.json';
+const DEFAULTS_PROVENANCE_FILE_NAME = 'defaults-provenance.json';
+/** Deliberately not `codearts`: gsd-core's own installer may sign defaults as its runtime. */
+const DEFAULTS_OWNER = 'gsd-codearts';
+const CONFIG_INDENT = 2;
 
 /** Build the descriptor object from the EoS context. */
 function descriptorOf(ctx) {
@@ -68,22 +81,23 @@ function parseArgs(argv) {
   return { command, root, force, error };
 }
 
+/** Expand a leading `~` in a user-supplied path. */
+function expandTilde(value, homedir = os.homedir) {
+  return path.resolve(value.replace(/^~(?=$|\/)/, typeof homedir === 'function' ? homedir() : homedir));
+}
+
 /**
  * Resolve the target config directory.
- * Priority: --root flag > CODEARTS_CONFIG_DIR env > ~/.codeartsdoer.
- * CodeArts' own launcher exports KERNEL_CONFIG_DIR for the same directory; we
- * honour it as a fallback so an install inside a CodeArts-spawned shell lands
- * where CodeArts actually reads.
+ * Priority: --root flag > CODEARTS_CONFIG_DIR env > existing KERNEL_CONFIG_DIR
+ * > ~/.codeartsdoer. CodeArts' own launcher exports KERNEL_CONFIG_DIR for the
+ * same directory; honour it as a fallback so an install inside a CodeArts-
+ * spawned shell lands where CodeArts actually reads.
  */
-function resolveRoot(rootFlag) {
-  if (rootFlag) return path.resolve(rootFlag.replace(/^~(?=$|\/)/, os.homedir()));
-  if (process.env.CODEARTS_CONFIG_DIR) {
-    return path.resolve(process.env.CODEARTS_CONFIG_DIR.replace(/^~(?=$|\/)/, os.homedir()));
-  }
-  if (process.env.KERNEL_CONFIG_DIR && fs.existsSync(process.env.KERNEL_CONFIG_DIR)) {
-    return path.resolve(process.env.KERNEL_CONFIG_DIR);
-  }
-  return path.join(os.homedir(), '.codeartsdoer');
+function resolveRoot(rootFlag, env = process.env, homedir = os.homedir) {
+  if (rootFlag) return expandTilde(rootFlag, homedir);
+  if (env.CODEARTS_CONFIG_DIR) return expandTilde(env.CODEARTS_CONFIG_DIR, homedir);
+  if (env.KERNEL_CONFIG_DIR && fs.existsSync(env.KERNEL_CONFIG_DIR)) return path.resolve(env.KERNEL_CONFIG_DIR);
+  return path.join(typeof homedir === 'function' ? homedir() : homedir, '.codeartsdoer');
 }
 
 // ── Crypto + IO helpers ─────────────────────────────────────────────────────
@@ -106,21 +120,39 @@ function atomicWrite(filePath, content, mode) {
   fs.renameSync(tmp, filePath);
 }
 
+/** Write one artifact, preserving its executable bit when it has one. */
+function writeArtifact(target, artifact) {
+  atomicWrite(target, artifact.content, artifact.mode);
+}
+
 // ── Manifest helpers ────────────────────────────────────────────────────────
 
-/** Read manifest { files: [{ path, sha256 }] }, or null if absent/unparseable. */
+/**
+ * Read the install manifest, or null when absent. A present-but-unreadable
+ * manifest throws: silently treating it as absent would either skip change
+ * protection or leave orphaned files behind on uninstall.
+ */
 function readManifest(root) {
+  const file = path.join(root, MANIFEST_NAME);
+  let raw;
   try {
-    const parsed = JSON.parse(fs.readFileSync(path.join(root, MANIFEST_NAME), 'utf8'));
-    return { files: Array.isArray(parsed.files) ? parsed.files : [] };
-  } catch {
-    return null;
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || !Array.isArray(parsed.files)) throw new Error('missing "files" array');
+    return parsed;
+  } catch (err) {
+    throw new Error(`${file} is not a valid gsd-codearts manifest: ${err.message}`);
   }
 }
 
-/** Write manifest atomically. */
-function writeManifest(root, entries) {
-  atomicWrite(path.join(root, MANIFEST_NAME), JSON.stringify({ files: entries }, null, 2) + '\n');
+/** Write the manifest atomically, preserving optional install metadata. */
+function writeManifest(root, entries, meta = {}) {
+  atomicWrite(path.join(root, MANIFEST_NAME), `${JSON.stringify({ ...meta, files: entries }, null, CONFIG_INDENT)}\n`);
 }
 
 /** Remove directories left empty after deleting tracked files. */
@@ -149,17 +181,144 @@ function pruneEmptyDirs(root, filePaths) {
   return pruned;
 }
 
+// ── GSD machine-wide defaults ───────────────────────────────────────────────
+
+/** `$GSD_HOME/.gsd/defaults.json`, else `~/.gsd/defaults.json`. */
+function gsdDefaultsPath(homedir = os.homedir, env = process.env) {
+  const home = typeof homedir === 'function' ? homedir() : homedir;
+  return path.join(env.GSD_HOME || home, GSD_DIR_NAME, DEFAULTS_FILE_NAME);
+}
+
+/** A JSON object read from disk; unreadable, absent or non-object counts as empty. */
+function readJsonObject(file) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Set the one default a non-Claude runtime cannot run without in GSD's
+ * machine-wide defaults: `resolve_model_ids: "omit"`. Without it the engine
+ * falls through to Claude's tier aliases and hands CodeArts subagents
+ * `opus`/`sonnet`, which the host cannot resolve. An explicit `true` opt-in is
+ * the user's and stays.
+ *
+ * The engine's `runtime` key is deliberately not written: `codearts` is not a
+ * gsd-core registry runtime, and its descriptor accessors throw on unknown ids.
+ * The install marker plus the projected engine's `.claude` → `.codeartsdoer`
+ * rewrites carry the identity instead.
+ *
+ * A sidecar records what this install set so uninstall can revert it without
+ * touching a user's own value.
+ */
+function writeRuntimeDefaults({ env = process.env, homedir = os.homedir } = {}) {
+  const defaultsPath = gsdDefaultsPath(homedir, env);
+  const defaults = readJsonObject(defaultsPath);
+  const setNow = {};
+  if (defaults.resolve_model_ids !== true && defaults.resolve_model_ids !== 'omit') {
+    defaults.resolve_model_ids = 'omit';
+    setNow.resolve_model_ids = true;
+  }
+  if (Object.keys(setNow).length === 0) return setNow;
+
+  fs.mkdirSync(path.dirname(defaultsPath), { recursive: true });
+  atomicWrite(defaultsPath, `${JSON.stringify(defaults, null, CONFIG_INDENT)}\n`);
+
+  const provenancePath = path.join(path.dirname(defaultsPath), DEFAULTS_PROVENANCE_FILE_NAME);
+  const provenance = readJsonObject(provenancePath);
+  provenance.version ??= 1;
+  const keys = provenance.keys && typeof provenance.keys === 'object' ? provenance.keys : {};
+  provenance.keys = keys;
+  const entry = keys.resolve_model_ids || { setValue: defaults.resolve_model_ids, runtimes: [] };
+  entry.setValue = defaults.resolve_model_ids;
+  if (!Array.isArray(entry.runtimes)) entry.runtimes = [];
+  if (!entry.runtimes.includes(DEFAULTS_OWNER)) entry.runtimes.push(DEFAULTS_OWNER);
+  keys.resolve_model_ids = entry;
+  atomicWrite(provenancePath, `${JSON.stringify(provenance, null, CONFIG_INDENT)}\n`);
+  return setNow;
+}
+
+/** Undo writeRuntimeDefaults; never removes a value the user changed. */
+function revertRuntimeDefaults({ env = process.env, homedir = os.homedir } = {}) {
+  const defaultsPath = gsdDefaultsPath(homedir, env);
+  const gsdDir = path.dirname(defaultsPath);
+  const provenancePath = path.join(gsdDir, DEFAULTS_PROVENANCE_FILE_NAME);
+  if (!fs.existsSync(provenancePath)) return [];
+  const provenance = readJsonObject(provenancePath);
+  const keys = provenance.keys && typeof provenance.keys === 'object' ? provenance.keys : {};
+  const defaults = fs.existsSync(defaultsPath) ? readJsonObject(defaultsPath) : null;
+  const reverted = [];
+  for (const [key, entry] of Object.entries(keys)) {
+    if (!entry || !Array.isArray(entry.runtimes)) {
+      delete keys[key];
+      continue;
+    }
+    entry.runtimes = entry.runtimes.filter((owner) => owner !== DEFAULTS_OWNER);
+    if (entry.runtimes.length > 0) continue;
+    if (defaults && defaults[key] === entry.setValue) {
+      delete defaults[key];
+      reverted.push(key);
+    }
+    delete keys[key];
+  }
+  if (reverted.length > 0) {
+    if (Object.keys(defaults).length === 0) fs.rmSync(defaultsPath, { force: true });
+    else atomicWrite(defaultsPath, `${JSON.stringify(defaults, null, CONFIG_INDENT)}\n`);
+  }
+  if (Object.keys(keys).length === 0) fs.rmSync(provenancePath, { force: true });
+  else atomicWrite(provenancePath, `${JSON.stringify(provenance, null, CONFIG_INDENT)}\n`);
+  try {
+    fs.rmdirSync(gsdDir);
+  } catch {
+    // Non-empty: something else owns it.
+  }
+  return reverted;
+}
+
+/** Report the defaults an install just set. */
+function reportRuntimeDefaults(setNow) {
+  for (const key of Object.keys(setNow)) {
+    console.log(`${OK} Set ${key}: ${JSON.stringify(readJsonObject(gsdDefaultsPath())[key])} in ${gsdDefaultsPath()}`);
+  }
+}
+
+// ── Runner resolution ───────────────────────────────────────────────────────
+
+/** The node that ran this install; hooks must not depend on PATH. */
+function resolveNodePath() {
+  const base = path.basename(process.execPath).toLowerCase().replace(/\.exe$/, '');
+  return base === 'node' || base === 'bun' ? process.execPath : 'node';
+}
+
+/** The bash that can run GSD's shell hooks (Git Bash on Windows). */
+function resolveBashPath(coreRoot) {
+  try {
+    const { hooksSurface } = engineLoader.loadEngine(coreRoot);
+    const resolved = hooksSurface.resolveBashExecutable({ platform: process.platform, env: process.env });
+    return resolved || 'bash';
+  } catch {
+    return 'bash';
+  }
+}
+
 // ── Projection assembly ────────────────────────────────────────────────────
 
 /** Build every artifact an install writes, in a deterministic order. */
-function buildAllArtifacts(coreRoot) {
-  return [
-    ...projection.buildProjectedArtifacts({ coreRoot }),
-    ...projection.buildCommandArtifacts({ coreRoot }),
+function buildAllArtifacts(coreRoot, { root = path.join(os.homedir(), '.codeartsdoer') } = {}) {
+  const pathPrefix = projection.computePathPrefix({ coreRoot, root });
+  const artifacts = [
+    ...projection.buildProjectedArtifacts({ coreRoot, pathPrefix }),
+    ...projection.buildCommandArtifacts({ coreRoot, pathPrefix }),
     ...projection.buildHookArtifacts({ coreRoot }),
+    projection.buildHooksPackageJsonArtifact(),
     // The engine ships with the projection: every skill and workflow resolves
     // gsd_run into <configDir>/gsd-core/bin/gsd-tools.cjs.
-    ...projection.buildGsdCoreArtifacts({ coreRoot }),
+    ...projection.buildGsdCoreArtifacts({ coreRoot, pathPrefix }),
+    // The engine reads its own source corpus at runtime (/gsd-surface).
+    ...projection.buildEngineSourceArtifacts({ coreRoot }),
     // gsd-core/VERSION is installer-written in an official install; the engine
     // reads it first for every version gate.
     projection.buildVersionArtifact({ coreRoot }),
@@ -167,8 +326,18 @@ function buildAllArtifacts(coreRoot) {
     // scripts/fix-slash-commands.cjs or every gsd-tools call crashes.
     ...projection.buildScriptsArtifacts({ coreRoot }),
     projection.buildRuntimeMarkerArtifact(),
-    ...plugin.buildPluginArtifacts({ coreRoot }),
+    ...plugin.buildPluginArtifacts({
+      coreRoot,
+      root,
+      nodePath: resolveNodePath(),
+      bashPath: resolveBashPath(coreRoot),
+    }),
   ];
+  // Last writer wins on any residual path collision so the manifest never
+  // records the same file twice; insertion order is preserved.
+  const byPath = new Map();
+  for (const artifact of artifacts) byPath.set(artifact.relativePath, artifact);
+  return [...byPath.values()];
 }
 
 /** Hook scripts the bridge plugin spawns, for projection integrity checks. */
@@ -187,73 +356,106 @@ function countArtifacts(artifacts, prefix, flatOnly = false) {
     : a.relativePath.startsWith(prefix))).length;
 }
 
+/** `N noun(s)` with a regular plural. */
+function plural(count, noun) {
+  return `${count} ${noun}${count === 1 ? '' : 's'}`;
+}
+
 // ── Commands ────────────────────────────────────────────────────────────────
 
-/** install — handshake, project, atomic-write, manifest. */
+/** install — handshake, project, hash-check, atomic-write, manifest. */
 function cmdInstall({ root, force }) {
   console.log(`${C.cyan}gsd-codearts install${C.reset} → ${root}`);
 
   const ctx = eos.initialize();
   const desc = descriptorOf(ctx);
-  console.log(`${OK} Handshake: protocol v${desc.protocolVersion} (core: ${ctx.coreRoot})`);
+  console.log(`${OK} Handshake: protocol v${desc.protocolVersion}, profile "${desc.profile}" (core: ${ctx.coreRoot})`);
 
-  const artifacts = buildAllArtifacts(ctx.coreRoot);
-  const prev = readManifest(root);
+  const coreRoot = ctx.coreRoot;
+  const reuse = projection.shouldReuseArgsNonce(root);
+  const artifacts = projection.withArgsNonce({ coreRoot, root, reuse }, () => buildAllArtifacts(coreRoot, { root }));
+
+  let prev = null;
+  try {
+    prev = readManifest(root);
+  } catch (err) {
+    if (!force) {
+      console.error(`${FAIL} ${err.message}`);
+      console.error('    Change protection needs a readable manifest. Re-run with --force to reinstall anyway.');
+      return 1;
+    }
+    console.log(`${WARN} ${err.message}`);
+    console.log(`${WARN} Proceeding without change protection (--force).`);
+  }
   const prevHash = prev ? new Map(prev.files.map((f) => [f.path, f.sha256])) : new Map();
 
-  // Phase 1 — validate every artifact before writing any of them. Bailing out
-  // mid-loop would leave a partially updated tree whose hashes no longer match
-  // the stale manifest, and the next install would misreport gsd-codearts's own
-  // writes as user modifications.
-  const userModified = [];
+  // Pass 1 — detect user edits before touching the tree, so a refusal writes nothing.
+  const conflicts = [];
   for (const art of artifacts) {
     const target = path.join(root, art.relativePath);
     const oldHash = prevHash.get(target);
-    if (oldHash !== undefined && fs.existsSync(target)
-        && sha256(fs.readFileSync(target, 'utf8')) !== oldHash) {
-      userModified.push(art.relativePath);
-    }
+    if (oldHash === undefined || !fs.existsSync(target)) continue;
+    if (sha256(fs.readFileSync(target, 'utf8')) !== oldHash) conflicts.push(art.relativePath);
   }
-  if (userModified.length > 0 && !force) {
-    console.error(`${FAIL} ${userModified.length} file(s) modified since the last install — refusing to overwrite:`);
-    for (const rel of userModified) console.error(`    ${rel}`);
-    console.error(`    Nothing was written. Re-run with --force to clobber.`);
+  if (conflicts.length > 0 && !force) {
+    for (const rel of conflicts) console.error(`${FAIL} modified since the last install: ${rel}`);
+    console.error(`    Refusing to overwrite ${plural(conflicts.length, 'file')}. Nothing was written.`);
+    console.error('    Re-run with --force to clobber the edits.');
     return 1;
   }
+  for (const rel of conflicts) console.log(`${WARN} Clobbering user-modified file (--force): ${rel}`);
 
-  // Phase 2 — write everything, then the manifest.
+  const defaultsSet = writeRuntimeDefaults();
+  reportRuntimeDefaults(defaultsSet);
+
+  // Pass 2 — write the projection.
   const entries = [];
+  const produced = new Set();
   for (const art of artifacts) {
     const target = path.join(root, art.relativePath);
-    if (userModified.includes(art.relativePath)) {
-      console.log(`${WARN} Clobbering user-modified file (--force): ${art.relativePath}`);
-    }
-    atomicWrite(target, art.content, art.mode);
+    writeArtifact(target, art);
     entries.push({ path: target, sha256: sha256(art.content) });
+    produced.add(target);
+  }
+
+  // Pass 3 — drop files a previous version tracked that this one no longer ships.
+  let removedStale = 0;
+  for (const [target, oldHash] of prevHash) {
+    if (produced.has(target) || !fs.existsSync(target)) continue;
+    try {
+      if (sha256(fs.readFileSync(target, 'utf8')) !== oldHash) {
+        console.log(`${WARN} Keeping user-modified stale file: ${path.relative(root, target)}`);
+        continue;
+      }
+      fs.unlinkSync(target);
+      removedStale++;
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
   }
 
   const count = (prefix, flatOnly = false) => countArtifacts(artifacts, prefix, flatOnly);
-  const agentCount = count('agents/');
-  const skillCount = count('skills/');
-  const commandCount = count('commands/');
-  const hookCount = count('hooks/', true);
-  const hookLibCount = count('hooks/lib/');
-  const engineCount = artifacts.filter(
-    (a) => a.relativePath.startsWith('gsd-core/') && a.relativePath !== projection.RUNTIME_MARKER_RELATIVE_PATH,
-  ).length;
-  const pluginCount = count('plugin/');
-  const scriptCount = count('scripts/');
+  console.log(
+    `${OK} Projected ${plural(count('commands/'), 'command')}, ` +
+    `${count('skills/')} skills, ${count('agents/')} agents`,
+  );
+  console.log(
+    `${OK} Bundled ${plural(count('hooks/', true), 'hook script')} + ` +
+    `${count('hooks/lib/')} lib helpers, ${count('scripts/')} package scripts`,
+  );
+  console.log(
+    `${OK} Bundled gsd-core engine (${count('gsd-core/')} files, ` +
+    `runtime marker "${projection.RUNTIME_MARKER_VALUE}")`,
+  );
+  console.log(`${OK} Installed hook bridge plugin (${projection.PLUGIN_RELATIVE_PATH})`);
 
-  if (agentCount) console.log(`${OK} Projected ${agentCount} agent${agentCount === 1 ? '' : 's'}`);
-  if (skillCount) console.log(`${OK} Projected ${skillCount} skill${skillCount === 1 ? '' : 's'}`);
-  if (commandCount) console.log(`${OK} Projected ${commandCount} command${commandCount === 1 ? '' : 's'}`);
-  if (hookCount) console.log(`${OK} Projected ${hookCount} hook scripts + ${hookLibCount} lib helpers`);
-  if (engineCount) console.log(`${OK} Bundled gsd-core engine (${engineCount} files, runtime marker "${projection.RUNTIME_MARKER_VALUE}")`);
-  if (scriptCount) console.log(`${OK} Projected ${scriptCount} runtime script${scriptCount === 1 ? '' : 's'} (load-time requires)`);
-  if (pluginCount) console.log(`${OK} Installed hook bridge plugin (${projection.PLUGIN_RELATIVE_PATH})`);
-
-  writeManifest(root, entries);
-  console.log(`${OK} Manifest written (${entries.length} files)`);
+  writeManifest(root, entries, {
+    mode: 'traditional',
+    version: projection.buildVersionArtifact({ coreRoot }).content,
+    defaults: defaultsSet.resolve_model_ids ? { resolve_model_ids: 'omit' } : null,
+  });
+  const staleNote = removedStale ? `, ${removedStale} stale removed` : '';
+  console.log(`${OK} Manifest written (${plural(entries.length, 'file')}${staleNote})`);
   console.log(`${OK} Done. Restart CodeArts to pick up the new commands, agents and skills.`);
   return 0;
 }
@@ -261,9 +463,17 @@ function cmdInstall({ root, force }) {
 /** uninstall — delete every tracked file (missing is fine) then the manifest. */
 function cmdUninstall({ root }) {
   console.log(`${C.cyan}gsd-codearts uninstall${C.reset} → ${root}`);
-  const manifest = readManifest(root);
-  if (!manifest || manifest.files.length === 0) {
+  let manifest;
+  try {
+    manifest = readManifest(root);
+  } catch (err) {
+    console.error(`${FAIL} ${err.message}`);
+    console.error('    Fix or delete the manifest manually, then re-run uninstall.');
+    return 1;
+  }
+  if (!manifest || !Array.isArray(manifest.files) || manifest.files.length === 0) {
     console.log(`${WARN} No manifest found — nothing to uninstall.`);
+    revertRuntimeDefaults();
     return 0;
   }
   let removed = 0;
@@ -280,29 +490,141 @@ function cmdUninstall({ root }) {
   } catch (err) {
     if (err.code !== 'ENOENT') throw err;
   }
-  console.log(`${OK} Removed ${removed} file${removed === 1 ? '' : 's'} + manifest.`);
+  console.log(`${OK} Removed ${plural(removed, 'file')} + manifest.`);
 
   const pruned = pruneEmptyDirs(root, manifest.files.map((f) => f.path));
   if (pruned > 0) console.log(`${OK} Pruned ${pruned} empty director${pruned === 1 ? 'y' : 'ies'}.`);
+
+  const reverted = revertRuntimeDefaults();
+  if (reverted.length > 0) {
+    console.log(`${OK} Reverted ${reverted.join(', ')} in ${gsdDefaultsPath()} (set by this install)`);
+  }
   return 0;
 }
 
 /** descriptor — print the EoS descriptor as JSON. */
 function cmdDescriptor() {
   const ctx = eos.initialize();
-  process.stdout.write(JSON.stringify(descriptorOf(ctx), null, 2) + '\n');
+  process.stdout.write(JSON.stringify(descriptorOf(ctx), null, CONFIG_INDENT) + '\n');
   return 0;
 }
 
-/** doctor — verify core, handshake, projection integrity and installed files. */
-function cmdDoctor() {
-  console.log(`${C.cyan}gsd-codearts doctor${C.reset}`);
+/** Lines for an installed traditional tree: missing/modified files, runner health. */
+function inspectInstalled(root, coreRoot) {
+  const lines = [];
+  let failed = false;
+  let manifest;
+  try {
+    manifest = readManifest(root);
+  } catch (err) {
+    return { lines: [`${FAIL} ${err.message}`], failed: true };
+  }
+  if (!manifest) {
+    lines.push(`${OK} Not installed in ${root} — package checks only. Run: gsd-codearts install`);
+    return { lines, failed: false };
+  }
+  const modified = [];
+  const missing = [];
+  for (const entry of manifest.files || []) {
+    if (!fs.existsSync(entry.path)) missing.push(path.relative(root, entry.path));
+    else if (sha256(fs.readFileSync(entry.path, 'utf8')) !== entry.sha256) {
+      modified.push(path.relative(root, entry.path));
+    }
+  }
+  for (const rel of modified) lines.push(`${WARN} modified since the last install: ${rel} (a reinstall needs --force)`);
+  for (const rel of missing) {
+    lines.push(`${FAIL} Missing since the last install: ${rel}`);
+    failed = true;
+  }
+  const modifiedNote = modified.length ? `, ${modified.length} modified` : '';
+  const missingNote = missing.length ? `, ${missing.length} missing` : '';
+  lines.push(
+    `${OK} Manifest: ${plural((manifest.files || []).length - missing.length, 'file')} intact` +
+    `${modifiedNote}${missingNote}`,
+  );
+
+  const pluginPath = path.join(root, projection.PLUGIN_RELATIVE_PATH);
+  if (!fs.existsSync(pluginPath)) {
+    lines.push(`${FAIL} Hook bridge missing: ${projection.PLUGIN_RELATIVE_PATH}`);
+    failed = true;
+  } else {
+    const refs = pluginHookReferences(fs.readFileSync(pluginPath, 'utf8'));
+    let dangling = 0;
+    for (const file of refs) {
+      if (!fs.existsSync(path.join(root, 'hooks', file))) {
+        lines.push(`${FAIL} Dangling hook: ${projection.PLUGIN_RELATIVE_PATH} → hooks/${file}`);
+        dangling++;
+        failed = true;
+      }
+    }
+    if (dangling === 0) lines.push(`${OK} Hook bridge: ${plural(refs.length, 'script')} referenced, all present`);
+  }
+  const hooksPkg = path.join(root, 'hooks', 'package.json');
+  if (!fs.existsSync(hooksPkg)) {
+    lines.push(`${FAIL} hooks/package.json missing — CJS hooks may load as ESM`);
+    failed = true;
+  }
+
+  const agentDir = path.join(root, 'agents');
+  if (fs.existsSync(agentDir)) {
+    for (const entry of fs.readdirSync(agentDir).sort()) {
+      if (!entry.startsWith('gsd-') || !entry.endsWith('.md')) continue;
+      const stem = entry.slice(0, -'.md'.length);
+      if (stem.length < 2 || stem.length > 20) {
+        lines.push(`${FAIL} Agent name exceeds CodeArts' 2-20 character limit: ${entry}`);
+        failed = true;
+      }
+    }
+  }
+
+  const resolveModelIds = readJsonObject(gsdDefaultsPath()).resolve_model_ids;
+  if (resolveModelIds === 'omit') {
+    lines.push(`${OK} Defaults: resolve_model_ids is "omit" in ${gsdDefaultsPath()}`);
+  } else if (resolveModelIds === true) {
+    lines.push(
+      `${WARN} Defaults: resolve_model_ids is true — the user's choice; ` +
+      'CodeArts subagents may be pinned to model ids the host cannot resolve',
+    );
+  } else {
+    lines.push(
+      `${FAIL} Defaults: resolve_model_ids is not "omit" in ${gsdDefaultsPath()} — ` +
+      'the engine may hand CodeArts Claude aliases. Re-run install.',
+    );
+    failed = true;
+  }
+
+  const engine = path.join(root, 'gsd-core', 'bin', 'gsd-tools.cjs');
+  if (!fs.existsSync(engine)) {
+    lines.push(`${FAIL} Engine missing: gsd-core/bin/gsd-tools.cjs`);
+    failed = true;
+  } else {
+    try {
+      const { execFileSync } = require('node:child_process');
+      const identity = execFileSync(process.execPath, [engine, 'runtime-identity', '--raw'], {
+        encoding: 'utf8',
+        env: { ...process.env, GSD_RUNTIME: projection.RUNTIME },
+        cwd: root,
+        timeout: 15000,
+      });
+      const parsed = JSON.parse(identity);
+      lines.push(`${OK} Engine: gsd-tools.cjs runs (${parsed.packageName || 'gsd-core'} ${parsed.version || '?'})`);
+    } catch (err) {
+      lines.push(`${FAIL} Engine: gsd-tools.cjs cannot run: ${err.message.split('\n')[0]}`);
+      failed = true;
+    }
+  }
+  return { lines, failed };
+}
+
+/** doctor — handshake, declared dispatch, projection integrity and installed state. */
+function cmdDoctor({ root, checkInstalled = false }) {
+  console.log(`${C.cyan}gsd-codearts doctor${C.reset} → ${root}`);
   let coreRoot;
   try {
     coreRoot = eos.resolveCoreRoot();
   } catch (err) {
     console.error(`${FAIL} gsd-core not found: ${err.message}`);
-    console.error(`    Install @opengsd/gsd-core first.`);
+    console.error('    Install @opengsd/gsd-core first.');
     return 1;
   }
   console.log(`${OK} gsd-core present: ${coreRoot}`);
@@ -326,15 +648,26 @@ function cmdDoctor() {
     ? ctx.SDK.shouldFlattenDispatch(d)
     : true;
   console.log(
-    `${OK} Dispatch (negotiated): ${d.namedDispatch ? 'named' : 'unnamed'}, ` +
+    `${OK} Dispatch (declared): ${d.namedDispatch ? 'named' : 'unnamed'}, ` +
     `depth ${d.maxDepth}, background ${d.background ? 'on' : 'off'}, ` +
     `isolation ${d.isolation}, concurrency ${d.maxConcurrency}` +
     (flattened ? ' — GSD runs inline (flattened)' : ' — GSD may dispatch background agents'),
   );
+  console.log(
+    `${OK} Dispatch (applied by the engine): the projected runtime entry declares ` +
+    'isolation none and concurrency 1 — waves run inline',
+  );
 
-  const artifacts = buildAllArtifacts(coreRoot);
+  const artifacts = projection.withArgsNonce(
+    { coreRoot, root, reuse: false },
+    () => buildAllArtifacts(coreRoot, { root }),
+  );
   const produced = new Set(artifacts.map((a) => a.relativePath));
   const pluginArtifact = artifacts.find((a) => a.relativePath === projection.PLUGIN_RELATIVE_PATH);
+  if (!pluginArtifact) {
+    console.error(`${FAIL} Hook bridge missing from the projection: ${projection.PLUGIN_RELATIVE_PATH}`);
+    return 1;
+  }
   const dangling = [];
   if (pluginArtifact) {
     for (const hookFile of pluginHookReferences(pluginArtifact.content)) {
@@ -343,7 +676,9 @@ function cmdDoctor() {
   }
   if (dangling.length > 0) {
     for (const item of dangling) console.error(`${FAIL} Dangling hook: ${item}`);
-    console.error(`    The bridge plugin references scripts the projection did not emit.`);
+    console.error(
+      '    The bridge plugin references scripts the projection did not emit. This is a bug in src/projection.cjs.',
+    );
     return 1;
   }
   console.log(`${OK} Hook bridge references only projected scripts`);
@@ -355,8 +690,6 @@ function cmdDoctor() {
   }
   console.log(`${OK} Engine: gsd-tools.cjs present, runtime marker "${projection.RUNTIME_MARKER_VALUE}"`);
 
-  // gsd-core/VERSION is read first by readHostVersion()/resolveVersionFrom();
-  // without it every version gate degrades to 0.0.0.
   const versionEntry = path.join(coreRoot, 'gsd-core', 'VERSION');
   const expectedVersion = JSON.parse(fs.readFileSync(path.join(coreRoot, 'package.json'), 'utf8')).version;
   const versionArtifact = artifacts.find((a) => a.relativePath === 'gsd-core/VERSION');
@@ -370,9 +703,6 @@ function cmdDoctor() {
   }
   console.log(`${OK} Version: gsd-core ${expectedVersion}`);
 
-  // gsd-tools's module graph reaches outside gsd-core/: command-roster.cjs
-  // requires scripts/fix-slash-commands.cjs at load time (#1223). A projection
-  // that drops it installs a gsd-tools that cannot start.
   const scriptEntry = path.join(coreRoot, 'scripts', 'fix-slash-commands.cjs');
   if (!fs.existsSync(scriptEntry)) {
     console.error(`${FAIL} Load-time script missing from gsd-core package: ${scriptEntry}`);
@@ -384,12 +714,32 @@ function cmdDoctor() {
   }
   console.log(`${OK} Runtime scripts: load-time module graph complete`);
 
+  const longAgents = artifacts
+    .filter((artifact) => artifact.relativePath.startsWith('agents/'))
+    .map((artifact) => artifact.relativePath.slice('agents/'.length, -'.md'.length))
+    .filter((stem) => stem.length < 2 || stem.length > 20);
+  if (longAgents.length > 0) {
+    for (const stem of longAgents) {
+      console.error(`${FAIL} Agent name exceeds CodeArts' 2-20 character limit: ${stem}`);
+    }
+    return 1;
+  }
+
   const count = (prefix, flatOnly = false) => countArtifacts(artifacts, prefix, flatOnly);
   console.log(
     `${OK} Projection: ${count('agents/')} agents, ${count('skills/')} skills, ` +
     `${count('commands/')} commands, ${count('hooks/', true)} hooks ` +
     `(+${count('hooks/lib/')} lib helpers), ${count('scripts/')} scripts, ${count('plugin/')} plugin`,
   );
+
+  if (checkInstalled) {
+    const state = inspectInstalled(root, coreRoot);
+    for (const line of state.lines) console.log(line);
+    if (state.failed) {
+      console.log(`${FAIL} Unhealthy.`);
+      return 1;
+    }
+  }
   console.log(`${OK} Healthy.`);
   return 0;
 }
@@ -403,7 +753,7 @@ Usage:
   gsd-codearts install [--root <dir>] [--force]
   gsd-codearts uninstall [--root <dir>]
   gsd-codearts descriptor
-  gsd-codearts doctor
+  gsd-codearts doctor [--root <dir>]
 
 Options:
   --root <dir>     CodeArts config dir (default: ~/.codeartsdoer).
@@ -426,7 +776,11 @@ function main() {
     case 'install': return cmdInstall({ root: resolveRoot(root), force });
     case 'uninstall': return cmdUninstall({ root: resolveRoot(root) });
     case 'descriptor': return cmdDescriptor();
-    case 'doctor': return cmdDoctor();
+    case 'doctor': {
+      const resolved = resolveRoot(root);
+      const checkInstalled = root !== null || fs.existsSync(path.join(resolved, MANIFEST_NAME));
+      return cmdDoctor({ root: resolved, checkInstalled });
+    }
     default:
       printUsage();
       return command === null ? 0 : 2;
@@ -440,13 +794,22 @@ if (require.main === module) {
 
 module.exports = {
   parseArgs,
+  expandTilde,
   resolveRoot,
   sha256,
   atomicWrite,
+  writeArtifact,
   readManifest,
   writeManifest,
   pruneEmptyDirs,
+  gsdDefaultsPath,
+  readJsonObject,
+  writeRuntimeDefaults,
+  revertRuntimeDefaults,
+  resolveNodePath,
+  resolveBashPath,
   buildAllArtifacts,
   pluginHookReferences,
+  inspectInstalled,
   main,
 };

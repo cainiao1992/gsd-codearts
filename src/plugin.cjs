@@ -13,8 +13,8 @@
 const projection = require('./projection.cjs');
 
 /** Build the plugin artifact for install/doctor. */
-function buildPluginArtifacts({ coreRoot }) {
-  return projection.buildPluginArtifact({ coreRoot });
+function buildPluginArtifacts({ coreRoot, root, nodePath, bashPath }) {
+  return projection.buildPluginArtifact({ coreRoot, root, nodePath, bashPath });
 }
 
 module.exports = Object.freeze({
