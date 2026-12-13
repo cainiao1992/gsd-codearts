@@ -1,6 +1,6 @@
 {
   "name": "gsd-codearts",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Embeds GSD in Huawei Cloud CodeArts Agent CLI through the GSD Host-Integration Interface.",
   "license": "Apache-2.0",
   "author": "cainiao1992",
@@ -17,11 +17,11 @@
     "prepack": "npm run lint && npm test"
   },
   "dependencies": {
-    "@opengsd/gsd-core": "1.24.0"
+    "@opengsd/gsd-core": "1.25.0"
   },
   "engines": {
     "node": ">=24.0.0",
-    "gsd": "1.24.0"
+    "gsd": "1.25.0"
   },
   "keywords": [
     "gsd",
