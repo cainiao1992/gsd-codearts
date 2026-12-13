@@ -12,9 +12,12 @@ jobs:
   upgrade:
     runs-on: ubuntu-latest
     steps:
-      # fetch-tags: release 步骤依赖 git describe 定位上一个 tag 生成 release notes
+      # fetch-depth: 0 keeps the full history so `git describe <tag>^` can find
+      # the previous release tag; a shallow clone produced "Initial release"
+      # notes for v0.2.1 even though v0.1.2 existed.
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           fetch-tags: true
 
       - uses: actions/setup-node@v4
