@@ -203,3 +203,65 @@ test('agent aliases keep every reference consistent', () => {
     assert.doesNotMatch(p.applyAgentAliases(longName), new RegExp(`\\b${longName}\\b`));
   }
 });
+
+test('CodeArts project instructions resolve to AGENTS.md at the project root', () => {
+  assert.equal(
+    p.convertClaudeToCodeArtsMarkdown('Read ./.claude/CLAUDE.md'),
+    'Read AGENTS.md',
+  );
+  assert.equal(
+    p.convertClaudeToCodeArtsMarkdown('Read ~/.claude/CLAUDE.md'),
+    'Read ~/.codeartsdoer/AGENTS.md',
+  );
+  assert.equal(
+    p.convertClaudeToCodeArtsMarkdown('"claude_md_path": "./.claude/CLAUDE.md"'),
+    '"claude_md_path": "AGENTS.md"',
+  );
+});
+
+test('the bundled config defaults point claude_md_path at AGENTS.md, not .codeartsdoer/AGENTS.md', () => {
+  const artifacts = p.buildGsdCoreArtifacts({ coreRoot: CORE });
+  for (const rel of ['gsd-core/bin/shared/config-defaults.manifest.json', 'gsd-core/templates/config.json']) {
+    const artifact = artifacts.find((item) => item.relativePath === rel);
+    assert.match(artifact.content, /"claude_md_path": "AGENTS\.md"/);
+    assert.doesNotMatch(artifact.content, /\.codeartsdoer\/AGENTS\.md/);
+  }
+});
+
+test('the new-project workflow keeps Claude\'s own instruction filename', () => {
+  const artifact = p.pinInstructionFileRuntime({
+    relativePath: p.NEW_PROJECT_WORKFLOW_PATH,
+    content: '`AGENTS.md` for codex/opencode/kilo/kimi, `.claude/CLAUDE.md` for claude',
+  });
+  assert.match(artifact.content, /`AGENTS\.md` for codex\/opencode\/kilo\/kimi\/codearts/);
+  assert.match(artifact.content, /`\.claude\/CLAUDE\.md` for claude/);
+});
+
+test('quoted and block-scalar descriptions project exactly once', () => {
+  const quoted = p.projectCommand('x', [
+    '---',
+    'description: "Has: a colon"',
+    '---',
+    'Body',
+  ].join('\n'));
+  assert.equal(quoted.content.split('\n')[1], 'description: "Has: a colon"');
+
+  const folded = p.projectAgent('gsd-x.md', [
+    '---',
+    'description: >-',
+    '  First line',
+    '  second line',
+    '---',
+    'Body',
+  ].join('\n'));
+  assert.equal(folded.content.split('\n')[1], 'description: First line second line');
+});
+
+test('engine workflows keep project instructions at the project root', () => {
+  const artifacts = p.buildGsdCoreArtifacts({ coreRoot: CORE });
+  for (const rel of ['gsd-core/workflows/quick.md', 'gsd-core/workflows/plan-phase.md']) {
+    const artifact = artifacts.find((item) => item.relativePath === rel);
+    assert.doesNotMatch(artifact.content, /\.codeartsdoer\/AGENTS\.md/);
+    assert.match(artifact.content, /AGENTS\.md/);
+  }
+});

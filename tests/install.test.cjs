@@ -191,3 +191,27 @@ test('launcher and shell hooks keep the executable bit after install', () => {
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('install refuses to overwrite a corrupt ~/.gsd/defaults.json', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-codearts-defaults-'));
+  const home = makeHome('gsd-codearts-home-');
+  const defaults = path.join(home, '.gsd', 'defaults.json');
+  const corrupt = '{"workflow":{"keep":true},}\n';
+  try {
+    fs.writeFileSync(defaults, corrupt);
+    let failed = false;
+    try {
+      run(['install', '--root', root], home);
+    } catch (err) {
+      failed = true;
+      assert.match(String(err.stderr), /is not valid JSON/);
+      assert.match(String(err.stderr), /Nothing was written/);
+    }
+    assert.ok(failed, 'install must exit non-zero on a corrupt defaults file');
+    assert.equal(fs.readFileSync(defaults, 'utf8'), corrupt, 'the corrupt file must not be rewritten');
+    assert.equal(fs.existsSync(path.join(root, '.gsd-codearts-manifest.json')), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

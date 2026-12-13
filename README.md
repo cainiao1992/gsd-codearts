@@ -70,6 +70,7 @@ gsd-codearts uninstall
 | Capability | CodeArts |
 |---|---|
 | Lifecycle hooks | gsd-core's OpenCode plugin is projected to `plugin/gsd-core.js`; CodeArts fires the same `tool.execute.before/after`, `experimental.session.compacting` and `event` hooks. No settings.json wiring exists or is needed. |
+| Project instructions | CodeArts reads **`AGENTS.md`**: project rules at `<project>/AGENTS.md`, personal rules at `~/.codeartsdoer/AGENTS.md`. `CLAUDE.md` is not a CodeArts instruction file. The projection rewrites Claude's filename to `AGENTS.md` and keeps the project-level file at the project root, never under `.codeartsdoer/`. CodeArts' separate native rules live under `.codeartsdoer/rule`. |
 | Hook runner | `GSD_HOOK_RUNTIME` and `GSD_HOOK_SHELL` are baked in at install time. The plugin runs inside a Bun-compiled binary, so `process.execPath` is not a JS runtime, and a GUI-launched session may have no `node` on PATH. |
 | `gsd_run` | Every fenced shell block that calls `gsd_run` gets its own definition: CodeArts' Bash tool starts a fresh shell per call, so the definition GSD writes in the first block would otherwise be gone by the next. |
 | Plugin marketplace mode | Not applicable. CodeArts loads `plugin/*.js` from its config root itself; there is no versioned cache or marketplace command to install into. |

@@ -189,14 +189,31 @@ function gsdDefaultsPath(homedir = os.homedir, env = process.env) {
   return path.join(env.GSD_HOME || home, GSD_DIR_NAME, DEFAULTS_FILE_NAME);
 }
 
-/** A JSON object read from disk; unreadable, absent or non-object counts as empty. */
-function readJsonObject(file) {
+/**
+ * A JSON object read from disk. Absent counts as `{}`; unreadable/corrupt is
+ * `{}` only in the default (tolerant) mode. Callers that rewrite the file must
+ * pass `{ strict: true }` so a parse failure cannot silently discard the
+ * user's other keys.
+ */
+function readJsonObject(file, { strict = false } = {}) {
+  let raw;
   try {
-    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-  } catch {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    if (err.code === 'ENOENT') return {};
+    if (strict) throw new Error(`${file}: ${err.message}`);
     return {};
   }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    if (strict) throw new Error(`${file} is not valid JSON: ${err.message}`);
+    return {};
+  }
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+  if (strict) throw new Error(`${file} must contain a JSON object`);
+  return {};
 }
 
 /**
@@ -216,7 +233,7 @@ function readJsonObject(file) {
  */
 function writeRuntimeDefaults({ env = process.env, homedir = os.homedir } = {}) {
   const defaultsPath = gsdDefaultsPath(homedir, env);
-  const defaults = readJsonObject(defaultsPath);
+  const defaults = readJsonObject(defaultsPath, { strict: true });
   const setNow = {};
   if (defaults.resolve_model_ids !== true && defaults.resolve_model_ids !== 'omit') {
     defaults.resolve_model_ids = 'omit';
@@ -249,7 +266,7 @@ function revertRuntimeDefaults({ env = process.env, homedir = os.homedir } = {})
   if (!fs.existsSync(provenancePath)) return [];
   const provenance = readJsonObject(provenancePath);
   const keys = provenance.keys && typeof provenance.keys === 'object' ? provenance.keys : {};
-  const defaults = fs.existsSync(defaultsPath) ? readJsonObject(defaultsPath) : null;
+  const defaults = fs.existsSync(defaultsPath) ? readJsonObject(defaultsPath, { strict: true }) : null;
   const reverted = [];
   for (const [key, entry] of Object.entries(keys)) {
     if (!entry || !Array.isArray(entry.runtimes)) {
@@ -405,7 +422,14 @@ function cmdInstall({ root, force }) {
   }
   for (const rel of conflicts) console.log(`${WARN} Clobbering user-modified file (--force): ${rel}`);
 
-  const defaultsSet = writeRuntimeDefaults();
+  let defaultsSet = {};
+  try {
+    defaultsSet = writeRuntimeDefaults();
+  } catch (err) {
+    console.error(`${FAIL} ${err.message}`);
+    console.error('    Fix or remove the corrupt file, then re-run install. Nothing was written.');
+    return 1;
+  }
   reportRuntimeDefaults(defaultsSet);
 
   // Pass 2 — write the projection.
@@ -495,7 +519,12 @@ function cmdUninstall({ root }) {
   const pruned = pruneEmptyDirs(root, manifest.files.map((f) => f.path));
   if (pruned > 0) console.log(`${OK} Pruned ${pruned} empty director${pruned === 1 ? 'y' : 'ies'}.`);
 
-  const reverted = revertRuntimeDefaults();
+  let reverted = [];
+  try {
+    reverted = revertRuntimeDefaults();
+  } catch (err) {
+    console.log(`${WARN} Could not revert defaults: ${err.message}`);
+  }
   if (reverted.length > 0) {
     console.log(`${OK} Reverted ${reverted.join(', ')} in ${gsdDefaultsPath()} (set by this install)`);
   }

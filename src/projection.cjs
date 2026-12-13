@@ -68,6 +68,26 @@ function applyAgentAliases(content) {
 // ── Text conversion ─────────────────────────────────────────────────────────
 
 /**
+ * CodeArts reads the project instruction file at the project root
+ * (`<project>/AGENTS.md`), never under `.codeartsdoer/`. The upstream engine
+ * path rewrite runs before the Claude → CodeArts conversion and has already
+ * turned `./.claude/CLAUDE.md` into `./.codeartsdoer/CLAUDE.md`; this pass puts
+ * the file back at the root after the CLAUDE.md → AGENTS.md rename. Personal
+ * `~/.codeartsdoer/AGENTS.md` is untouched.
+ */
+function normalizeProjectInstructionFile(content) {
+  let out = content;
+  out = out.replace(/\.\/\.codeartsdoer\/AGENTS\.md/g, 'AGENTS.md');
+  out = out.replace(
+    /(^|[^\w/])\.codeartsdoer\/AGENTS\.md/g,
+    (_, lead) => `${lead}AGENTS.md`,
+  );
+  out = out.replace(/AGENTS\.md or AGENTS\.md if either exists/g, 'AGENTS.md if it exists');
+  out = out.replace(/AGENTS\.md or AGENTS\.md/g, 'AGENTS.md');
+  return out;
+}
+
+/**
  * Rewrite a Claude-flavoured markdown/JS body for CodeArts.
  *
  * `pathPrefix` is what every `~/.claude` / `$HOME/.claude` reference becomes:
@@ -90,6 +110,23 @@ function convertClaudeToCodeArtsMarkdown(content, { pathPrefix = '$HOME/.codeart
   // Full home forms first — they carry the install root, not just the dir name.
   converted = converted.replace(/~\/\.claude(?![\w-])/g, tildePrefix);
   converted = converted.replace(/\$HOME\/\.claude(?![\w-])/g, homePrefix);
+  // CodeArts loads the project instruction file at the PROJECT ROOT
+  // (`AGENTS.md`), not under `.codeartsdoer/`; the personal-level AGENTS.md
+  // lives at `~/.codeartsdoer/AGENTS.md`. Special-case the file before the
+  // generic `.claude/` → `.codeartsdoer/` rewrite, or the root file would be
+  // sent to a directory the host never reads.
+  converted = converted.replace(
+    /(^|[^\w/-])\.\/\.claude\/CLAUDE\.md/g,
+    (_, lead) => `${lead}AGENTS.md`,
+  );
+  converted = converted.replace(
+    /(^|[^\w/-])\.claude\/CLAUDE\.md/g,
+    (_, lead) => `${lead}AGENTS.md`,
+  );
+  // Source often says "./CLAUDE.md or ./.claude/CLAUDE.md"; both now name the
+  // same root file, so collapse the duplicate pair.
+  converted = converted.replace(/AGENTS\.md or AGENTS\.md if either exists/g, 'AGENTS.md if it exists');
+  converted = converted.replace(/AGENTS\.md or AGENTS\.md/g, 'AGENTS.md');
   // Relative forms keep their relative shape.
   converted = converted.replace(/\.\/\.claude\//g, `./${dirName}/`);
   converted = converted.replace(/\.claude\/skills\//g, `${dirName}/skills/`);
@@ -109,7 +146,7 @@ function convertClaudeToCodeArtsMarkdown(content, { pathPrefix = '$HOME/.codeart
   converted = converted.replace(/\bCLAUDE\.md\b/g, 'AGENTS.md');
   // Branding
   converted = converted.replace(/\bClaude Code\b/g, 'CodeArts');
-  return converted;
+  return normalizeProjectInstructionFile(converted);
 }
 
 // ── Frontmatter helpers ─────────────────────────────────────────────────────
@@ -139,7 +176,7 @@ function extractDescription(fmRaw) {
   const index = lines.findIndex((line) => /^description:/.test(line));
   if (index === -1) return '';
   const value = lines[index].replace(/^description:\s*/, '').trim();
-  if (value !== '>' && value !== '|') return value;
+  if (!/^[>|][+-]?$/.test(value)) return value.replace(/^["']|["']$/g, '');
   const parts = [];
   for (let i = index + 1; i < lines.length; i++) {
     if (!/^\s+/.test(lines[i]) || lines[i].trim() === '') break;
@@ -471,6 +508,7 @@ function pinInstructionFileRuntime(artifact) {
   // own label in the enumeration; put it back, since this workflow describes
   // every runtime, not just this install.
   content = content.replace(/`\.codeartsdoer\/AGENTS\.md` for claude/g, '`.claude/CLAUDE.md` for claude');
+  content = content.replace(/`AGENTS\.md` for claude/g, '`.claude/CLAUDE.md` for claude');
   // Teach the workflow's own runtime detector about this install root. The
   // pinned query above already answers correctly, but other uses of $RUNTIME
   // in the same workflow should agree.
@@ -625,6 +663,10 @@ function patchEngineRuntime(content, relativePath) {
   out = out.replace("    claude: 'CodeArts',", "    claude: 'Claude Code',");
   out = out.replace(
     "if (canonical === 'claude')\n        return '.codeartsdoer/AGENTS.md';",
+    "if (canonical === 'claude')\n        return '.claude/CLAUDE.md';",
+  );
+  out = out.replace(
+    "if (canonical === 'claude')\n        return 'AGENTS.md';",
     "if (canonical === 'claude')\n        return '.claude/CLAUDE.md';",
   );
   out = out.replace("const RUNTIME_LABELS = {\n", "const RUNTIME_LABELS = {\n    codearts: 'CodeArts',\n");
@@ -970,6 +1012,7 @@ module.exports = Object.freeze({
   DIR_NAME,
   AGENT_NAME_ALIASES,
   applyAgentAliases,
+  normalizeProjectInstructionFile,
   convertClaudeToCodeArtsMarkdown,
   splitFrontmatter,
   extractField,
