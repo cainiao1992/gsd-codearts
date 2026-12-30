@@ -43,7 +43,7 @@ function loadEngine(coreRoot) {
 
 /**
  * Compute the path prefix every `~/.claude/`-style reference becomes, through
- * gsd-core's own `_computePathPrefix` (single owner of the $HOME/absolute
+ * gsd-core's own `computePathPrefix` (single owner of the $HOME/absolute
  * spelling). CodeArts always installs into its config root, never a project
  * tree, so `isGlobal` is always true.
  */
@@ -52,7 +52,9 @@ function computePathPrefix({ coreRoot, root, platform = process.platform, homedi
   const home = typeof homedir === 'function'
     ? homedir()
     : (homedir || require('node:os').homedir());
-  return conversion._computePathPrefix({
+  // 1.26.0 promoted computePathPrefix to a public export (ADR-4909) and dropped the old name.
+  const compute = conversion.computePathPrefix || conversion._computePathPrefix;
+  return compute({
     isGlobal: true,
     isOpencode: false,
     isWindowsHost: platform === 'win32',
